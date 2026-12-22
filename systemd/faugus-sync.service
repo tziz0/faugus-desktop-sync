@@ -1,0 +1,14 @@
+[Unit]
+Description=faugus-sync after Faugus and its game have exited
+# One start per save while no Faugus process is left. The default 5 starts in 10 s is within
+# reach of quick edits and would stop the watcher; 20 still stops a sync that retriggers itself.
+StartLimitIntervalSec=10
+StartLimitBurst=20
+
+[Service]
+Type=oneshot
+# --wait sleeps until no Faugus GUI, tray or runner is left, however long a game lasts.
+TimeoutStartSec=infinity
+# A refused change exits 1 and is notified once by faugus-sync itself.
+SuccessExitStatus=1
+ExecStart=%h/.local/bin/faugus-sync --wait

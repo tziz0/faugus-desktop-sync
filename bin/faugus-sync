@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Keep desktop launchers in step with the Faugus Launcher game list.
+
+One launcher per visible game: added when a game is added, removed when it is
+deleted or hidden, updated when its name or icon changes. Only files called
+faugus-*.desktop that run "faugus-launcher --game ID" are ever changed.
+
+--wait is what the systemd unit uses: Faugus and a running game both rewrite
+games.json from memory, so sleep until they have exited, then sync and send a
+notification about what changed.
+"""
+
+import argparse
+import configparser
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = Path.home()
+ROOT = Path(os.environ['FAUGUS_SYNC_ROOT']) if os.environ.get('FAUGUS_SYNC_ROOT') else None
+
+
+def output_path(relative):
+    return (ROOT if ROOT is not None else HOME) / relative
+
+
+GAMES_JSON = output_path('.local/share/faugus-launcher/games.json')
+APPS = output_path('.local/share/applications')
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config') / 'faugus-sync/config.ini'
+# Games follow Faugus's own default runner; a runner set per game stays as set.
+RUNNER = 'Default'
+PREFIX_ROOT = HOME / 'Faugus'  # where Faugus puts a new game's own prefix
+ICON_THEME = 'io.github.Faugus.faugus-launcher'
+GENERIC_NAME = 'Windows game'
+
+# Desktop Entry spec, "The Exec key": characters that force an argument to be quoted,
+# and the ones that must be backslash-escaped inside the quotes.
+RESERVED = set(" \t\n\"'\\><~|&;$*?#()`")
+QUOTE_ESCAPED = set("\"`$\\")
+
+
+def exec_arg(name):
+    """Encode one argument for an Exec= value."""
+    if any(c in RESERVED for c in name):
+        name = '"' + "".join("\\" + c if c in QUOTE_ESCAPED else c for c in name) + '"'
+    # Exec is a string-type value (so backslashes double again), and % starts a field code.
+    return name.replace("\\", "\\\\").replace("%", "%%")
+
+
+def unescape_string(value):
+    """Undo desktop-file string escapes (\\s \\n \\t \\r \\\\)."""
+    out, i = [], 0
+    while i < len(value):
+        c = value[i]
+        if c == "\\" and i + 1 < len(value):
+            out.append({"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(value[i + 1], "\\" + value[i + 1]))
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def split_exec(value):
+    """Split an Exec= value into arguments per the Desktop Entry spec."""
+    value = unescape_string(value)
+    args, cur, have, quoted, i = [], [], False, False, 0
+    while i < len(value):
+        c = value[i]
+        if quoted:
+            if c == "\\" and i + 1 < len(value) and value[i + 1] in QUOTE_ESCAPED:
+                cur.append(value[i + 1])
+                i += 1
+            elif c == '"':
+                quoted = False
+            else:
+                cur.append(c)
+        elif c == '"':
+            quoted = have = True
+        elif c in " \t":
+            if have:
+                args.append("".join(cur))
+                cur, have = [], False
+        else:
+            cur.append(c)
+            have = True
+        i += 1
+    if have:
+        args.append("".join(cur))
+    return [a.replace("%%", "%") for a in args]
+
+
+def format_title(title):
+    title = title.strip().lower()
+    title = re.sub(r'[^\w\s-]', '', title)
+    return re.sub(r'\s+', '-', title)
+
+
+def escape_string(value):
+    # The spec needs \s only for a leading space; menus show the rest raw.
+    value = ''.join({'\\': '\\\\', '\n': '\\n', '\t': '\\t', '\r': '\\r'}.get(c, c) for c in value)
+    return '\\s' + value[1:] if value.startswith(' ') else value
+
+
+def desktop_values(text):
+    values = {}
+    active = False
+    for line in text.splitlines():
+        if line.startswith('['):
+            active = line == '[Desktop Entry]'
+        elif active and '=' in line:
+            key, value = line.split('=', 1)
+            values[key] = value
+    return values
+
+
+def load_config():
+    """The optional [sync] settings and [names] table; see config.ini.example."""
+    parser = configparser.ConfigParser(delimiters=('=',), comment_prefixes=('#',), interpolation=None, strict=False)
+    parser.optionxform = str  # game titles are case-sensitive
+    parser.read(CONFIG, encoding='utf-8')
+    section = parser['sync'] if parser.has_section('sync') else {}
+    names = {k.strip(): v.strip() for k, v in parser['names'].items() if v.strip()} if parser.has_section('names') else {}
+    return {
+        'wrapper': [os.path.expanduser(a) for a in shlex.split(section.get('wrapper', ''))],
+        'shared_prefix': os.path.expanduser(section.get('shared_prefix', '')),
+        'names': names,
+    }
+
+
+def launcher_keys(game, names, icon):
+    """The [Desktop Entry] keys faugus-sync owns, in file order."""
+    title = game['title']
+    keywords = []
+    for word in (title, game['gameid']):
+        if word.casefold() not in (k.casefold() for k in keywords):
+            keywords.append(word)
+    return {
+        'Name': escape_string(names.get(title, title)),
+        'GenericName': GENERIC_NAME,
+        'Keywords': ''.join(escape_string(k).replace(';', '\\;') + ';' for k in keywords),
+        'Icon': escape_string(icon),
+    }
+
+
+def launcher_game(values):
+    args = split_exec(values.get('Exec', ''))
+    for i, arg in enumerate(args[:-2]):
+        if Path(arg).name == 'faugus-launcher' and args[i + 1] == '--game':
+            return args[i + 2]
+    return None
+
+
+def faugus_pids():
+    # The GUI rewrites games.json from memory, and a running game's runner
+    # rewrites it every 30 s (playtime); either would undo or lose our edit.
+    pids = []
+    for path in Path('/proc').glob('[0-9]*/cmdline'):
+        try:
+            args = path.read_bytes().split(b'\0')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        # A module invocation, not a shell/test command mentioning the module.
+        if any(args[i] == b'-m' and args[i + 1] in
+               (b'faugus.tray_only', b'faugus.launcher', b'faugus.runner') for i in range(len(args) - 1)):
+            pids.append(int(path.parent.name))
+    return pids
+
+
+def faugus_busy():
+    return bool(faugus_pids())
+
+
+def wait_for_faugus():
+    # Sleep on the processes themselves (no polling) until none is left.
+    # The sync that follows still applies every guard, faugus_busy() included.
+    while True:
+        pids = faugus_pids()
+        if not pids:
+            return
+        for pid in pids:
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            select.select([fd], [], [])
+            os.close(fd)
+        time.sleep(1)  # the GUI starts a runner, a runner ends beside its last save
+
+
+REPORT = {'told': [], 'refused': [], 'notify': False}
+
+
+def notify(told, refused):
+    # --wait only: say what the unattended sync did. A refusal that stands is
+    # reported once, not after every game.
+    seen = output_path('.local/state/faugus-sync/refused')
+    was = seen.read_text(encoding='utf-8') if seen.exists() else ''
+    now = '\n'.join(refused)
+    if now != was:
+        seen.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(seen, now)
+    lines = told + (refused if now != was else [])
+    # A launcher that went because you just deleted the game is not news.
+    if not lines or all(line.startswith('removed ') for line in lines):
+        return
+    title = 'Game launchers updated' if told else 'faugus-sync refused a change'
+    if ROOT is not None:  # isolated test: never a real notification
+        print(f'notify: {title}: ' + ' | '.join(lines))
+        return
+    try:
+        subprocess.run(['notify-send', '-a', 'faugus-sync', title,
+                        '\n'.join(lines[:6])], timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def atomic_write(path, text):
+    fd, tmp = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--dry-run', action='store_true', help='print what would change')
+    parser.add_argument('--wait', action='store_true', help='wait for Faugus to exit first, then notify')
+    options = parser.parse_args(argv)
+    status, changes = 0, 0
+    told, refused = REPORT['told'], REPORT['refused']
+    REPORT['notify'] = options.wait and not options.dry_run
+    if options.wait:
+        wait_for_faugus()  # before the lock, so a sync run by hand is not refused meanwhile
+
+    def note(message):
+        print(f'faugus-sync: {message}', file=sys.stderr)
+
+    def refuse(message):
+        nonlocal status
+        status = 1
+        refused.append(message)
+        note(message)
+
+    def change(message):
+        nonlocal changes
+        changes += 1
+        told.append(message)
+        print(('would ' if options.dry_run else '') + message)
+
+    # One sync at a time; a second one would write from a stale read.
+    def acquire_lock(lock):
+        # --wait queues behind a sync run by hand and then reads fresh.
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if options.wait else fcntl.LOCK_NB))
+        while options.wait and faugus_busy():
+            # Faugus started while this sync queued: wait again, without holding the lock.
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            wait_for_faugus()
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+    if not options.dry_run:
+        lock = open(Path(os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()) / 'faugus-sync.lock', 'w')
+        try:
+            acquire_lock(lock)
+        except BlockingIOError:
+            refuse('another faugus-sync is running')
+            return status
+    original = GAMES_JSON.read_text(encoding='utf-8') if GAMES_JSON.exists() else None
+    if original is None:
+        # Missing is not empty: pruning against it would delete every launcher.
+        refuse(f'{GAMES_JSON} not found; changing nothing')
+        return status
+    games = json.loads(original)
+    if not isinstance(games, list):
+        raise ValueError('games.json must contain a list')
+    ids = set()
+    for game in games:
+        if not isinstance(game, dict) or not isinstance(game.get('title'), str):
+            raise ValueError('each game must be a dict with a string title')
+        gid = game.get('gameid')
+        if not isinstance(gid, str) or not gid or '/' in gid or '\x00' in gid or '\n' in gid or '\r' in gid or gid in ids:
+            raise ValueError(f'invalid or duplicate gameid: {gid!r}')
+        ids.add(gid)
+    config = load_config()
+    wrapper, shared = config['wrapper'], config['shared_prefix']
+    edits = []
+    for game in games:
+        title = game['title']
+        prefix = game.get('prefix', '')
+        defaults = {str(PREFIX_ROOT / format_title(title)), str(PREFIX_ROOT / game['gameid'])}
+        if shared and prefix in defaults and prefix != shared:
+            if Path(prefix).exists():
+                note(f'{title!r}: deliberate separate prefix exists: {prefix}; left alone')
+            else:
+                game['prefix'] = shared
+                edits.append(f'relocated {title!r} to {shared}')
+        if not game.get('runner'):
+            game['runner'] = RUNNER
+            edits.append(f'updated {title!r}: runner = {RUNNER}')
+        if not wrapper or game['runner'] in ('Linux-Native', 'Steam'):
+            continue
+        arguments = game.get('launch_arguments') or ''
+        tokens = shlex.split(arguments)
+        if tokens[-len(wrapper):] != wrapper:
+            # Append as text: splitting and joining would lose the user's own quoting.
+            game['launch_arguments'] = (arguments.rstrip() + ' ' + shlex.join(wrapper)).lstrip()
+            edits.append(f'wrapped {title!r}')
+
+    if edits:
+        if faugus_busy():
+            # Launchers must follow saved records only, so stop here.
+            refuse('close Faugus (and any game it runs) and run faugus-sync again; nothing changed')
+            return status
+        if not options.dry_run:
+            if not GAMES_JSON.exists() or GAMES_JSON.read_text(encoding='utf-8') != original:
+                refuse('games.json changed while syncing; run faugus-sync again; nothing changed')
+                return status
+            shutil.copyfile(GAMES_JSON, GAMES_JSON.with_name('games.json.faugus-sync.bak'))
+            atomic_write(GAMES_JSON, json.dumps(games, indent=4, ensure_ascii=False))
+        for edit in edits:
+            change(edit)
+
+    visible = {g['gameid']: g for g in games if not g.get('hidden')}
+    names = config['names']
+    ours = {}
+    for path in sorted(APPS.glob('faugus-*.desktop')):
+        text = path.read_text(encoding='utf-8')
+        values = desktop_values(text)
+        gid = launcher_game(values)
+        if gid is not None:
+            ours[path] = gid
+            if gid not in visible:
+                if not options.dry_run:
+                    path.unlink()
+                change(f'removed {path.name}')
+    for gid, game in visible.items():
+        icon = game.get('icon') or ''
+        icon = icon if icon and Path(icon).is_file() else ICON_THEME
+        keys = launcher_keys(game, names, icon)
+        paths = [p for p, target in ours.items() if target == gid]
+        if not paths:
+            path = APPS / f'faugus-{gid}.desktop'
+            if path.exists() or path.is_symlink():
+                refuse(f'skipped {path.name}: existing file is not ours for this game')
+            else:
+                if not options.dry_run:
+                    APPS.mkdir(parents=True, exist_ok=True)
+                    with path.open('x', encoding='utf-8') as f:
+                        f.write('[Desktop Entry]\nType=Application\n' +
+                                f'Name={keys["Name"]}\nGenericName={keys["GenericName"]}\n' +
+                                f'Keywords={keys["Keywords"]}\nComment=Faugus game\n' +
+                                f'Exec=/usr/bin/faugus-launcher --game {exec_arg(gid)}\n' +
+                                f'Icon={keys["Icon"]}\nTerminal=false\nCategories=Game;\nStartupNotify=false\n')
+                change(f'added {path.name}')
+        else:
+            for path in paths:
+                text = path.read_text(encoding='utf-8')
+                values = desktop_values(text)
+                if values.get('Hidden') == 'true' or values.get('NoDisplay') == 'true':
+                    note(f'{path.name} is hidden from the menu; left that way')
+                if any(values.get(k) != v for k, v in keys.items()):
+                    lines, active, seen = [], False, set()
+                    for line in text.splitlines():
+                        if line.startswith('['):
+                            if active:
+                                lines.extend(f'{k}={v}' for k, v in keys.items() if k not in seen)
+                            active = line == '[Desktop Entry]'
+                        key = line.split('=', 1)[0]
+                        if active and key in keys:
+                            line = f'{key}={keys[key]}'
+                            seen.add(key)
+                        lines.append(line)
+                    if active:
+                        lines.extend(f'{k}={v}' for k, v in keys.items() if k not in seen)
+                    if not options.dry_run:
+                        atomic_write(path, '\n'.join(lines) + '\n')
+                    change(f'updated {path.name}')
+        shortcut = APPS / f'{gid}.desktop'
+        if shortcut.is_file() and launcher_game(desktop_values(shortcut.read_text(encoding='utf-8'))) == gid:
+            note(f'duplicate Faugus shortcut: {shortcut.name}; left alone')
+    if not changes:
+        print('faugus-sync: no changes')
+    return status
+
+
+if __name__ == '__main__':
+    try:
+        code = main()
+    except (OSError, ValueError, TypeError, configparser.Error) as error:
+        print(f'faugus-sync: {error}', file=sys.stderr)
+        REPORT['refused'].append(str(error))
+        code = 1
+    if REPORT['notify']:
+        notify(REPORT['told'], REPORT['refused'])
+    sys.exit(code)

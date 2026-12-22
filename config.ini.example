@@ -1,0 +1,13 @@
+# Optional. Copy to ~/.config/faugus-sync/config.ini.
+
+[sync]
+# A command to put at the end of every Windows game's launch arguments.
+# wrapper = gamemoderun
+
+# Use one Wine prefix for all games. A game is only moved while the prefix Faugus
+# picked for it does not exist yet; existing prefixes are never touched.
+# shared_prefix = ~/Faugus/shared
+
+[names]
+# What the launcher should be called, when the title in Faugus is not what you want.
+# Title in Faugus = Name in the menu

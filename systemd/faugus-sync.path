@@ -1,0 +1,9 @@
+[Unit]
+Description=Sync game launchers when Faugus saves its game list
+
+[Path]
+PathChanged=%h/.local/share/faugus-launcher/games.json
+Unit=faugus-sync.service
+
+[Install]
+WantedBy=default.target
